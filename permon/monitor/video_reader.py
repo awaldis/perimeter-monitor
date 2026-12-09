@@ -9,6 +9,7 @@ overlaps with detection in the main thread.
 
 import time
 import threading
+import traceback
 from datetime import datetime
 from queue import Queue, Empty
 
@@ -20,7 +21,7 @@ from permon.config import (
   RECONNECT_DELAY_SECONDS
 )
 from permon.monitor.timing import StageTimer
-from permon.monitor.video_source import create_video_source
+from permon.monitor.video_source import create_video_source, mask_credentials
 
 
 class VideoStreamReader:
@@ -48,9 +49,14 @@ class VideoStreamReader:
     self.source.open()
 
     self.queue = Queue(maxsize=queue_size)
+    self._thread = None
     self.stopped = False
     self.read_error = False
     self.reconnecting = False
+    # Why the reader stopped, if an error stopped it (None at a normal end)
+    self.failure = None
+    self._last_error = None         # One-line form of the latest source error
+    self._last_logged_error = None  # Its traceback is logged only once
 
     # Track frame arrival times to measure actual source FPS
     self.frame_intervals = []
@@ -64,21 +70,35 @@ class VideoStreamReader:
     return self
 
   def _reader(self):
-    """Background thread that continuously reads frames."""
+    """Background thread: run the read loop, recording why if it dies."""
+    try:
+      self._read_frames()
+    except Exception as e:
+      # Source errors are handled inside the loop, so this is a bug here.
+      # read() then reports the failure instead of waiting forever.
+      self.failure = self._log_error("Video reader stopped", e)
+      self.read_error = True
+
+  def _read_frames(self):
+    """Read frames into the queue until stopped (or the end of a file)."""
     while not self.stopped:
       if not self.queue.full():
-        frame = self.source.read()
+        self._last_error = None
+        frame = self._call_source(self.source.read)
         frame_arrival_time = time.time()  # Timestamp AFTER read completes
 
         if frame is None:
-          # For files a failed read means end of video - stop normally.
+          # For files a failed read means end of video - stop normally,
+          # unless an error caused it.
           if not self.is_rtsp:
+            self.failure = self._last_error
             self.read_error = True
             self.stopped = True
             return
 
           # For RTSP the server may have gone quiet (FFmpeg gives up after its
-          # read timeout). Reconnect instead of killing the reader.
+          # read timeout), or an error occurred. Reconnect instead of killing
+          # the reader.
           if not self._reconnect():
             return
           continue
@@ -118,11 +138,11 @@ class VideoStreamReader:
         attempt += 1
         self._log(f"Stream read failed - reconnect attempt {attempt}")
 
-        self.source.close()
+        self._call_source(self.source.close)
 
         # Opening an RTSP URL can succeed while no data flows, so require an
         # actual frame before declaring the stream healthy again.
-        if self.source.open() and self.source.read() is not None:
+        if self._call_source(self.source.open) and self._call_source(self.source.read) is not None:
           self._log(f"Reconnected after {attempt} attempt(s)")
           # Don't let the outage gap skew the measured FPS
           self.last_frame_time = None
@@ -134,6 +154,35 @@ class VideoStreamReader:
       return False
     finally:
       self.reconnecting = False
+
+  def _call_source(self, method):
+    """
+    Call a source method, turning an unexpected error into a logged failure.
+
+    Returns:
+      The method's result, or None if it raised an exception
+    """
+    try:
+      return method()
+    except Exception as e:
+      self._last_error = self._log_error("Video source error", e)
+      return None
+
+  def _log_error(self, context, error):
+    """
+    Log an exception; its full traceback only the first time it occurs.
+
+    Returns:
+      The one-line form of the error, e.g. "ValueError: ..."
+    """
+    summary = mask_credentials(traceback.format_exception_only(error)[-1].strip())
+    if summary == self._last_logged_error:
+      self._log(f"{context}: {summary} (repeated)")
+    else:
+      self._last_logged_error = summary
+      details = "".join(traceback.format_exception(error)).rstrip()
+      self._log(f"{context}:\n{mask_credentials(details)}")
+    return summary
 
   def _sleep_unless_stopped(self, seconds):
     """Sleep in short slices so stop() stays responsive during a retry wait."""
@@ -151,14 +200,18 @@ class VideoStreamReader:
     Get the next frame from the queue.
 
     Blocks while the reader is reconnecting, so a stream outage doesn't look
-    like end-of-stream to the caller.
+    like end-of-stream to the caller. Returns failure once the reader has
+    stopped and the queue is empty, including when the reader thread has
+    died, so the caller never waits forever.
 
     Returns:
       Tuple of (success, frame), where frame is the cropped BGR image
     """
     while True:
-      # Only report failure once the buffer is drained and the reader is done
-      if self.queue.empty() and (self.stopped or self.read_error):
+      # Decide whether the reader is done before checking the queue: a done
+      # reader adds no more frames, so an empty queue then means the end
+      thread_died = self._thread is not None and not self._thread.is_alive()
+      if (self.stopped or self.read_error or thread_died) and self.queue.empty():
         return False, None
       try:
         # Use timeout to allow re-checking the stop condition

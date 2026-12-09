@@ -44,6 +44,33 @@ def video_path(tmp_path_factory):
   return str(path)
 
 
+# Sizes and frame counts of the parts of a stream whose resolution drops below
+# the crop region (which needs at least 240x180) and then comes back
+SIZE_SWITCH_PARTS = [(WIDTH, HEIGHT, 4), (160, 120, 3), (WIDTH, HEIGHT, 4)]
+
+
+@pytest.fixture(scope="module")
+def size_switch_path(tmp_path_factory):
+  """Raw H.264 whose resolution changes mid-stream, as a camera's can."""
+  directory = tmp_path_factory.mktemp("size_switch")
+  path = directory / "size_switch.h264"
+  with open(path, "wb") as joined:
+    for index, (width, height, count) in enumerate(SIZE_SWITCH_PARTS):
+      part = directory / f"part{index}.h264"
+      container = av.open(str(part), "w", format="h264")
+      stream = container.add_stream("libx264", rate=FPS)
+      stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+      for i in range(count):
+        image = np.full((height, width, 3), 60 * index + 10 * i, np.uint8)
+        for packet in stream.encode(av.VideoFrame.from_ndarray(image, format="bgr24")):
+          container.mux(packet)
+      for packet in stream.encode():
+        container.mux(packet)
+      container.close()
+      joined.write(part.read_bytes())
+  return str(path)
+
+
 def read_all(source):
   """Open a source and return every frame it produces."""
   assert source.open()
@@ -120,6 +147,66 @@ def test_dedicated_decoder_path(video_path, capsys, monkeypatch):
   assert source.hwaccel_active
   assert "Hardware decoding active: h264" in capsys.readouterr().out
   assert_same_frames(frames, read_all(PyAVSource(video_path, CROP)))
+
+
+def test_frames_too_small_for_the_region_are_skipped(size_switch_path, capsys):
+  """A frame smaller than the crop region is skipped, not a crash (2026-12-06 failure)."""
+  source = PyAVSource(size_switch_path, CROP)
+  frames = read_all(source)
+  usable = sum(count for width, height, count in SIZE_SWITCH_PARTS if width >= CROP[2])
+  assert len(frames) == usable
+  region_shape = (CROP[3] - CROP[1], CROP[2] - CROP[0], 3)
+  assert all(frame.shape == region_shape for frame in frames)
+  assert source.size_guard.skipped == 3
+  output = capsys.readouterr().out
+  assert "Frame size changed to 160x120" in output
+  assert f"Frame size back to {WIDTH}x{HEIGHT} after skipping 3 frame(s)" in output
+
+
+class FailingDecoder:
+  """Stands in for a hardware decoder after a GPU hang."""
+
+  def decode(self, packet):
+    raise av.error.FFmpegError(5, "Input/output error")
+
+
+def test_opencv_scales_a_size_change_instead(size_switch_path):
+  """OpenCV scales every frame to the first frame's size, so nothing is skipped."""
+  frames = read_all(OpenCVSource(size_switch_path, CROP))
+  assert len(frames) == sum(count for _, _, count in SIZE_SWITCH_PARTS)
+  assert all(frame.shape == (CROP[3] - CROP[1], CROP[2] - CROP[0], 3) for frame in frames)
+
+
+def test_hardware_failure_reopens_a_live_stream(video_path, capsys, monkeypatch):
+  """A confirmed hardware decoder that fails makes a live stream reopen, with a new decoder."""
+  monkeypatch.setattr(PyAVSource, "_dedicated_decoder_name", lambda self, codec_name: codec_name)
+  source = PyAVSource(video_path, CROP, is_live=True, hwaccel="qsv")
+  assert source.open()
+  assert source.read() is not None
+  assert source.hwaccel_active
+
+  source._hw_decoder = FailingDecoder()
+  assert source.read() is None  # The reader reconnects on None
+  assert "failed ([Errno 5] Input/output error); reopening the stream" in capsys.readouterr().out
+
+  # Reopening starts over with a new hardware decoder
+  frames = read_all(source)
+  assert source.hwaccel_active
+  assert_same_frames(frames, read_all(PyAVSource(video_path, CROP)))
+
+
+def test_hardware_failure_in_a_file_switches_to_software(video_path, capsys, monkeypatch):
+  monkeypatch.setattr(PyAVSource, "_dedicated_decoder_name", lambda self, codec_name: codec_name)
+  source = PyAVSource(video_path, CROP, hwaccel="qsv")
+  assert source.open()
+  assert source.read() is not None
+  source._hw_decoder = FailingDecoder()
+  # Software decoding picks up mid-stream: this file has no later keyframe,
+  # so nothing more decodes, but the read ends normally
+  while source.read() is not None:
+    pass
+  assert not source.hwaccel_active
+  assert "switching to software decoding" in capsys.readouterr().out
 
 
 def test_stream_facts(video_path):
@@ -225,3 +312,59 @@ def test_reader_reconnects_after_stream_drop(monkeypatch):
   assert all(success for success, _ in frames)
   # Two frames from the first connection, then frames from the third open()
   assert [int(frame[0, 0, 0]) for _, frame in frames] == [1, 1, 3, 3, 3]
+
+
+class CrashingSource(FlakySource):
+  """Live source whose third read raises, as the crop did on 2026-12-06."""
+
+  def read(self):
+    self.reads_since_open += 1
+    if self.opens == 1 and self.reads_since_open == 3:
+      raise ValueError("could not broadcast input array")
+    return np.full((2, 2, 3), self.opens, np.uint8)
+
+
+def test_reader_reconnects_after_source_error(monkeypatch, capsys):
+  source = CrashingSource()
+  monkeypatch.setattr(video_reader, "create_video_source", lambda *args, **kwargs: source)
+  monkeypatch.setattr(video_reader, "RECONNECT_DELAY_SECONDS", 0.01)
+
+  reader = VideoStreamReader("rtsp://camera/stream", is_rtsp=True).start()
+  frames = [reader.read() for _ in range(5)]
+  reader.stop()
+
+  assert all(success for success, _ in frames)
+  assert [int(frame[0, 0, 0]) for _, frame in frames] == [1, 1, 3, 3, 3]
+  output = capsys.readouterr().out
+  assert "Video source error:" in output and "Traceback" in output
+  assert "ValueError: could not broadcast input array" in output
+  assert reader.failure is None
+
+
+def test_source_error_in_a_file_is_reported(monkeypatch):
+  class BrokenSource(FlakySource):
+    def read(self):
+      raise ValueError("bad frame")
+
+  monkeypatch.setattr(video_reader, "create_video_source", lambda *args, **kwargs: BrokenSource())
+  reader = VideoStreamReader("clip.mp4").start()
+  assert reader.read() == (False, None)
+  assert reader.failure == "ValueError: bad frame"
+
+
+def test_read_returns_when_the_reader_crashes(monkeypatch):
+  monkeypatch.setattr(video_reader, "create_video_source", lambda *args, **kwargs: FlakySource())
+  reader = VideoStreamReader("rtsp://camera/stream", is_rtsp=True)
+  monkeypatch.setattr(reader, "_read_frames", lambda: 1 / 0)
+  reader.start()
+  assert reader.read() == (False, None)
+  assert reader.failure == "ZeroDivisionError: division by zero"
+
+
+def test_read_returns_when_the_reader_thread_is_gone(monkeypatch):
+  """However the thread ends, read() must not wait forever (the 77-hour wait)."""
+  monkeypatch.setattr(video_reader, "create_video_source", lambda *args, **kwargs: FlakySource())
+  reader = VideoStreamReader("rtsp://camera/stream", is_rtsp=True)
+  monkeypatch.setattr(reader, "_reader", lambda: None)
+  reader.start()
+  assert reader.read() == (False, None)

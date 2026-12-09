@@ -25,6 +25,7 @@ from collections import deque
 from datetime import datetime
 import os
 import re
+import time
 
 import av
 import cv2
@@ -51,6 +52,41 @@ def _log(message):
   timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
   # FFmpeg error text quotes the URL: keep rtsp://user:pass@host out of the log
   print(f"[{timestamp}] {mask_credentials(message)}")
+
+
+class FrameSizeGuard:
+  """
+  Recognizes frames too small to contain the detection region.
+
+  A camera can briefly send a lower resolution, for example while its encoder
+  restarts (on 2026-12-06 a frame 480 lines tall arrived instead of 2160, and
+  failing to crop it stopped the monitor).
+  The sources skip such frames instead of failing to crop them. One line is
+  logged when skipping starts and one when frames of a usable size return.
+  """
+
+  def __init__(self, crop):
+    _, _, self.min_width, self.min_height = crop
+    self.skipped = 0          # Frames skipped since the source was created
+    self._run = 0             # Frames skipped in the current run
+    self._run_start = 0.0
+
+  def fits(self, width, height):
+    """True if a width x height frame contains the detection region."""
+    if width >= self.min_width and height >= self.min_height:
+      if self._run:
+        _log(f"Frame size back to {width}x{height} after skipping {self._run} frame(s) "
+             f"over {time.monotonic() - self._run_start:.1f} s")
+        self._run = 0
+      return True
+
+    if not self._run:
+      self._run_start = time.monotonic()
+      _log(f"Frame size changed to {width}x{height}, too small for the detection region "
+           f"(needs at least {self.min_width}x{self.min_height}); skipping frames until it returns")
+    self._run += 1
+    self.skipped += 1
+    return False
 
 
 class PyAVSource:
@@ -112,6 +148,11 @@ class PyAVSource:
     self.hwaccel_active = False
     self._hw_decoder = None
     self._hw_pending = []   # Packets sent to an unconfirmed hardware decoder
+    # Set when a live stream must be reopened (see _decode_dedicated); read()
+    # then returns None and the reader reconnects
+    self._reopen_needed = False
+
+    self.size_guard = FrameSizeGuard(crop)
 
     # Chroma planes are half size, so the region can only be cut straight
     # from the planes if its edges are on even pixels
@@ -153,6 +194,7 @@ class PyAVSource:
 
     self._hw_decoder = None
     self._hw_pending = []
+    self._reopen_needed = False
     if dedicated:
       # Whether it works is only known once it decodes a frame
       self.hwaccel_active = False
@@ -242,6 +284,11 @@ class PyAVSource:
     Until it has produced a frame the decoder is unconfirmed: the packets it
     was given are kept, and if it fails they are decoded in software instead,
     so no frames are lost. The failure is logged with FFmpeg's own reason.
+
+    If a confirmed decoder fails later (an Intel GPU hang shows up here as
+    "Input/output error"), a live stream is reopened: decoding then restarts
+    at a keyframe, with a new hardware decoder. A file switches to software
+    decoding instead, which may damage frames until the next keyframe.
     """
     if self.hwaccel_active:
       try:
@@ -250,9 +297,13 @@ class PyAVSource:
         self.decode_errors += 1
         return []
       except av.error.FFmpegError as e:
-        _log(f"Hardware decoder {self._hw_name} failed ({e}); switching to software decoding")
         self._hw_decoder = None
         self.hwaccel_active = False
+        if self.is_live:
+          _log(f"Hardware decoder {self._hw_name} failed ({e}); reopening the stream to restart decoding")
+          self._reopen_needed = True
+          return []
+        _log(f"Hardware decoder {self._hw_name} failed ({e}); switching to software decoding")
         return self.decode(packet)
 
     self._hw_pending.append(packet)
@@ -348,18 +399,27 @@ class PyAVSource:
     """
     Run receive -> decode -> crop -> convert for the next frame.
 
-    Returns:
-      Cropped BGR image, or None at end of stream or on failure
-    """
-    while not self._frames:
-      with self.timer.stage("receive"):
-        packet = self.receive()
-      if packet is None:
-        return None
-      with self.timer.stage("decode"):
-        self._frames.extend(self.decode(packet))
+    Frames too small for the detection region are skipped (see FrameSizeGuard).
 
-    frame = self._frames.popleft()
+    Returns:
+      Cropped BGR image, or None at end of stream, on failure, or when a live
+      stream must be reopened
+    """
+    while True:
+      while not self._frames:
+        with self.timer.stage("receive"):
+          packet = self.receive()
+        if packet is None:
+          return None
+        with self.timer.stage("decode"):
+          self._frames.extend(self.decode(packet))
+        if self._reopen_needed:
+          return None
+
+      frame = self._frames.popleft()
+      if self.size_guard.fits(frame.width, frame.height):
+        break
+
     with self.timer.stage("crop"):
       region, fmt = self.crop(frame)
     with self.timer.stage("convert"):
@@ -404,6 +464,7 @@ class OpenCVSource:
     self.rtsp_transport = rtsp_transport
     self.timer = timer or StageTimer()
     self.stream = None
+    self.size_guard = FrameSizeGuard(crop)
 
     # Stream facts, filled in by open()
     self.width = 0
@@ -444,13 +505,18 @@ class OpenCVSource:
     """
     Read the next frame and crop it.
 
+    Frames too small for the detection region are skipped (see FrameSizeGuard).
+
     Returns:
       Cropped BGR image, or None at end of stream or on failure
     """
-    with self.timer.stage("decode+convert"):
-      success, frame = self.stream.read()
-    if not success:
-      return None
+    while True:
+      with self.timer.stage("decode+convert"):
+        success, frame = self.stream.read()
+      if not success:
+        return None
+      if self.size_guard.fits(frame.shape[1], frame.shape[0]):
+        break
     with self.timer.stage("crop"):
       x1, y1, x2, y2 = self.crop_box
       # Copy so the queue doesn't keep the whole 4K frame alive

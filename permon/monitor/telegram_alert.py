@@ -51,6 +51,17 @@ class TelegramAlerter:
 
     self._send_message(message)
 
+  def send_stopped_message(self, reason):
+    """Send a message saying the monitor stopped by itself and is no longer watching."""
+    if not self.is_enabled():
+      return
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    message = (f"Perimeter Monitor STOPPED\n{timestamp}\nReason: {reason}\n"
+               "Not watching until it is restarted.")
+
+    self._send_message(message)
+
   def check_and_alert(self, detections_by_class, frame, class_ids_by_track, boxes_by_track=None):
     """
     Check detections and send alerts for new alertable vehicles.

@@ -344,6 +344,12 @@ per day:
 - `YYYY-MM-DD/images/` and `labels/`: one screenshot and YOLO label file per
   clip frame, the layout FiftyOne imports
 
+Stream outages and video errors don't stop live monitoring: they are logged
+and the monitor reconnects. If it does stop by itself (anything other than
+Ctrl+C or `q`), it prints `ERROR: Monitor stopped by itself: <reason>`, sends
+a "Perimeter Monitor STOPPED" Telegram message if Telegram is set up, and
+exits with status 1.
+
 ### File Mode
 - `CLIPS_DIR/<name>_output.avi`: the full video with detection overlays
 - `CLIPS_DIR/<name>_output_frames/`: a screenshot and label file for every frame
@@ -368,7 +374,8 @@ vehicles being recorded the whole time they're parked). All checks are optional.
 
 The other test files are fast unit tests that need no camera video or model:
 `test_stall_tracker.py` (stall logic), `test_video_source.py` (decoding,
-cropping and reconnecting, on a generated video) and `test_timing.py`.
+cropping, frame size changes, reconnecting and reader failures, on generated
+video), `test_unplanned_stop.py` and `test_timing.py`.
 
 The videos are not in git (`input_4K/` by default); cases whose video is
 missing are skipped. `pytest` is installed from `requirements-dev.txt`.
@@ -431,6 +438,21 @@ If `vainfo` fails or lists no HEVC decode, install the driver
 (`intel-media-va-driver` or `intel-media-va-driver-non-free`). `"qsv"` also
 needs Intel's VPL runtime (`libmfx-gen1.2`). If step 3 works but `"qsv"`
 still fails here, the limit is PyAV's bundled FFmpeg, not the machine.
+
+### "Hardware decoder hevc_qsv failed ([Errno 5] Input/output error)"
+The Intel GPU's video engine hung while decoding; `sudo dmesg | grep -i "gpu hang"`
+shows a matching `GPU HANG` line. On a live stream the monitor reopens the
+stream and tries Quick Sync again, losing a few seconds of video. It has
+happened on the production machine (i5-1135G7) on 2026-11-13 and 2026-12-06.
+If it becomes frequent, set `DECODE_HWACCEL = None`: software decoding costs
+little more CPU there (0.74 cores versus 0.71 in `tools/benchmark_stages.py`).
+
+### "Frame size changed to WxH, too small for the detection region"
+The camera sent frames that don't contain the detection region (`CROP_*` in
+`config.py`). They are skipped until the normal size returns, which the log
+also reports. A short run can follow a camera hiccup: on 2026-12-06 a
+480-line frame arrived just after a GPU hang. If it lasts, check the camera's
+resolution setting for this stream.
 
 ### RTSP Connection Issues
 - Check network connectivity: `ping <camera-ip>`

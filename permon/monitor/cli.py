@@ -186,7 +186,17 @@ def record_and_alert(result, recorder, alerter=None):
     recorder.on_no_vehicle(result.annotated_frame, result.cropped_frame, result.detections)
 
 
+def report_unplanned_stop(reason, alerter):
+  """Say that the monitor stopped by itself: on screen, and by Telegram if enabled."""
+  reason = mask_credentials(reason)
+  timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"\n[{timestamp}] ERROR: Monitor stopped by itself: {reason}")
+  if alerter is not None:
+    alerter.send_stopped_message(reason)
+
+
 def main():
+  """Run the monitor. Returns the exit status: 0 normally, 1 if it stopped on a failure."""
   args = parse_args()
 
   video_source = args.video_source
@@ -297,6 +307,10 @@ def main():
     last_timing_report_time = time.time()
     last_queue_warning_time = 0
 
+  # A live stream ends only when the user stops it or something fails
+  user_stopped = False
+  failure = None
+
   try:
     while reader.isOpened():
       # Get the next cropped frame from the reader thread
@@ -376,14 +390,26 @@ def main():
           key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
           print("\nQuitting...")
+          user_stopped = True
           break
 
       frame_count += 1
 
   except KeyboardInterrupt:
     print("\nStopping early...")
+    user_stopped = True
+
+  except Exception as e:
+    failure = f"{type(e).__name__}: {e}"
+    raise
 
   finally:
+    if failure is None and not user_stopped:
+      if reader.failure:
+        failure = reader.failure
+      elif is_rtsp:
+        failure = "the video reader stopped"
+
     # Cleanup
     reader.stop()
 
@@ -407,4 +433,9 @@ def main():
       print(f"Done! {recorder.get_clip_count()} clip(s) saved to {recorder.get_output_dir()}")
     else:
       print(f"Done! Output saved to {output_video}")
+
+    if failure:
+      report_unplanned_stop(failure, alerter)
+
+  return 1 if failure else 0
 
